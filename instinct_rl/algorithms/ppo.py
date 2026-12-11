@@ -51,6 +51,9 @@ class PPO:
         gamma=0.998,
         lam=0.95,
         advantage_mixing_weights=1.0,
+        advantage_mixing_warmup_iters=0,
+        advantage_mixing_start_weights=None,
+        advantage_std_floor=1e-8,
         value_loss_coef=1.0,
         entropy_coef=0.0,
         learning_rate=1e-3,
@@ -126,9 +129,30 @@ class PPO:
         self.num_learning_epochs = num_learning_epochs
         self.num_mini_batches = num_mini_batches
         self.advantage_mixing_weights: float | torch.Tensor = (
-            torch.tensor(advantage_mixing_weights, device=self.device)
+            torch.tensor(advantage_mixing_weights, dtype=torch.float32, device=self.device)
             if isinstance(advantage_mixing_weights, (tuple, list))
             else advantage_mixing_weights
+        )
+        self.advantage_mixing_warmup_iters = int(advantage_mixing_warmup_iters)
+        self._target_advantage_mixing_weights = (
+            self.advantage_mixing_weights.clone()
+            if isinstance(self.advantage_mixing_weights, torch.Tensor)
+            else self.advantage_mixing_weights
+        )
+        if advantage_mixing_start_weights is not None:
+            self._start_advantage_mixing_weights: float | torch.Tensor = torch.tensor(
+                advantage_mixing_start_weights, dtype=torch.float32, device=self.device
+            )
+        elif isinstance(self._target_advantage_mixing_weights, torch.Tensor):
+            start = torch.zeros_like(self._target_advantage_mixing_weights)
+            start[0] = 1.0
+            self._start_advantage_mixing_weights = start
+        else:
+            self._start_advantage_mixing_weights = self._target_advantage_mixing_weights
+        self.advantage_std_floor: float | torch.Tensor = (
+            torch.tensor(advantage_std_floor, dtype=torch.float32, device=self.device)
+            if isinstance(advantage_std_floor, (tuple, list))
+            else float(advantage_std_floor)
         )
         self.value_loss_coef = value_loss_coef
         self.entropy_coef = entropy_coef
@@ -248,10 +272,16 @@ class PPO:
         last_values = self.actor_critic.evaluate(
             last_critic_obs if last_critic_obs is not None else last_extra_obs["policy"]
         ).detach()
-        self.storage.compute_returns(last_values, self.gamma, self.lam)
+        self.storage.compute_returns(last_values, self.gamma, self.lam, advantage_std_floor=self.advantage_std_floor)
 
     def update(self, current_learning_iteration):
         self.current_learning_iteration = current_learning_iteration
+        if self.advantage_mixing_warmup_iters > 0 and isinstance(self._target_advantage_mixing_weights, torch.Tensor):
+            alpha = min(max(float(current_learning_iteration) / float(self.advantage_mixing_warmup_iters), 0.0), 1.0)
+            self.advantage_mixing_weights = (
+                (1.0 - alpha) * self._start_advantage_mixing_weights
+                + alpha * self._target_advantage_mixing_weights
+            )
         mean_losses = defaultdict(float)
         average_stats = defaultdict(float)
         if self.actor_critic.is_recurrent:
@@ -375,7 +405,7 @@ class PPO:
             surrogate_clipped = -mixed_advantages * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
             surrogate_loss = (torch.max(surrogate, surrogate_clipped) * active).sum() / active.sum().clamp_min(1.0)
         else:
-            mixed_advantages = torch.mean(minibatch.advantages * self.advantage_mixing_weights * actor_col, dim=-1)
+            mixed_advantages = torch.sum(minibatch.advantages * self.advantage_mixing_weights * actor_col, dim=-1)
             surrogate = -mixed_advantages * ratio
             surrogate_clipped = -mixed_advantages * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
             if active is not None:

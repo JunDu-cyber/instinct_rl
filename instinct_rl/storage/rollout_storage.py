@@ -166,7 +166,7 @@ class RolloutStorage:
     def clear(self):
         self.step = 0
 
-    def compute_returns(self, last_values, gamma, lam):
+    def compute_returns(self, last_values, gamma, lam, advantage_std_floor=1e-8):
         advantage = 0
         for step in reversed(range(self.num_transitions_per_env)):
             if step == self.num_transitions_per_env - 1:
@@ -178,16 +178,24 @@ class RolloutStorage:
             advantage = delta + next_is_not_terminal * gamma * lam * advantage
             self.returns[step] = advantage + self.values[step]
 
-        # Compute and normalize the advantages
+        # Compute and normalize the advantages per reward column with optional per-column std floor
         self.advantages = self.returns - self.values
+        std_floor = torch.as_tensor(
+            advantage_std_floor, device=self.advantages.device, dtype=self.advantages.dtype
+        )
+        if std_floor.ndim == 1:
+            std_floor = std_floor.view(1, 1, -1)
         if self.value_masks is not None:
             mask = self.value_masks
             count = mask.sum(dim=(0, 1), keepdim=True).clamp_min(1.0)
             mean = (self.advantages * mask).sum(dim=(0, 1), keepdim=True) / count
             var = ((self.advantages - mean).square() * mask).sum(dim=(0, 1), keepdim=True) / count
-            self.advantages = ((self.advantages - mean) / (var.sqrt() + 1e-8)) * mask
+            self.advantages = ((self.advantages - mean) / torch.maximum(var.sqrt(), std_floor)) * mask
         else:
-            self.advantages = (self.advantages - self.advantages.mean()) / (self.advantages.std() + 1e-8)
+            adv_std = self.advantages.std(dim=(0, 1), keepdim=True, unbiased=False)
+            self.advantages = (self.advantages - self.advantages.mean(dim=(0, 1), keepdim=True)) / torch.maximum(
+                adv_std, std_floor
+            )
 
     def get_statistics(self):
         done = self.dones

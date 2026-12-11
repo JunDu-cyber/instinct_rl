@@ -245,13 +245,15 @@ def get_activation(act_name):
     elif act_name == "relu":
         return nn.ReLU()
     elif act_name == "crelu":
-        return nn.ReLU()
+        return nn.ReLU() # placeholder?
     elif act_name == "lrelu":
         return nn.LeakyReLU()
     elif act_name == "tanh":
         return nn.Tanh()
     elif act_name == "sigmoid":
         return nn.Sigmoid()
+    elif act_name == "swish":
+        return nn.SiLU()
     else:
         print("invalid activation function!")
         return None

@@ -8,7 +8,7 @@ setup(
     license="Modified MIT License",
     packages=find_packages(),
     description="Fast and simple RL algorithms implemented in pytorch",
-    python_requires=">=3.12,<3.13",
+    python_requires=">=3.10",
     install_requires=[
         "torch==2.11.0",
         "torchvision==0.26.0",
