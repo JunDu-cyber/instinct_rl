@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from instinct_rl.modules import ActorCritic
+from instinct_rl.modules.symmetry_regularization import PpoSymmetryHandler
 from instinct_rl.storage import RolloutStorage
 from instinct_rl.utils.utils import get_subobs_size
 
@@ -70,6 +71,7 @@ class PPO:
         critic_warmup_iterations: list[int] | None = None,
         critic_value_clipping: list[bool] | None = None,
         bootstrap_time_outs: bool = True,
+        symmetry_cfg: dict | None = None,
         device="cpu",
         **kwargs,
     ):
@@ -165,6 +167,9 @@ class PPO:
         self.clip_min_std = (
             torch.tensor(clip_min_std, device=self.device) if isinstance(clip_min_std, (tuple, list)) else clip_min_std
         )
+        self.symmetry = PpoSymmetryHandler(symmetry_cfg) if symmetry_cfg is not None else None
+        self.symmetry_loss_coef = self.symmetry.mirror_loss_coef if self.symmetry is not None else 0.0
+        self.critic_symmetry_loss_coef = self.symmetry.critic_mirror_loss_coef if self.symmetry is not None else 0.0
 
         # algorithm status
         self.current_learning_iteration = 0
@@ -190,6 +195,13 @@ class PPO:
             device=self.device,
             has_value_mask=self.value_mask_group is not None,
         )
+        if self.symmetry is not None:
+            self.symmetry.bind(
+                obs_format,
+                critic_obs_groups=self.critic_obs_groups,
+                is_recurrent=self.actor_critic.is_recurrent,
+                device=self.device,
+            )
 
     def _get_critic_obs(self, extra_obs: dict[str, torch.Tensor] | None):
         if extra_obs is None:
@@ -197,6 +209,10 @@ class PPO:
         if self.critic_obs_groups is not None:
             return torch.cat([extra_obs[g] for g in self.critic_obs_groups], dim=-1)
         return extra_obs.get("critic", None)
+
+    def set_normalizers(self, normalizers: dict):
+        if self.symmetry is not None:
+            self.symmetry.set_normalizers(normalizers)
 
     def test_mode(self):
         self.actor_critic.test()
@@ -319,10 +335,15 @@ class PPO:
         self.storage.clear()
         if hasattr(self.actor_critic, "clip_std"):
             self.actor_critic.clip_std(min=self.clip_min_std)
+        if self.symmetry is not None:
+            self.symmetry.symmetrize_action_std(self.actor_critic)
 
         return mean_losses, average_stats
 
     def compute_losses(self, minibatch):
+        orig_b = minibatch.obs.shape[0]
+        if self.symmetry is not None:
+            minibatch, orig_b = self.symmetry.augment_minibatch(minibatch)
         actor_hidden_states = minibatch.hidden_states.actor if self.actor_critic.is_recurrent else None
         self.actor_critic.act(minibatch.obs, masks=minibatch.masks, hidden_states=actor_hidden_states)
         actions_log_prob_batch = self.actor_critic.get_actions_log_prob(minibatch.actions)
@@ -359,19 +380,25 @@ class PPO:
                 else None
             )
 
-        # KL
+        active_orig = active[:orig_b] if active is not None else None
+
+        # KL (evaluated strictly on the un-augmented prefix [:orig_b])
         if self.desired_kl != None and self.schedule == "adaptive":
             with torch.inference_mode():
+                mu_orig = mu_batch[:orig_b]
+                sigma_orig = sigma_batch[:orig_b]
+                old_mu_orig = minibatch.old_mu[:orig_b]
+                old_sigma_orig = minibatch.old_sigma[:orig_b]
                 kl = torch.sum(
-                    torch.log(sigma_batch / minibatch.old_sigma + 1.0e-5)
-                    + (torch.square(minibatch.old_sigma) + torch.square(minibatch.old_mu - mu_batch))
-                    / (2.0 * torch.square(sigma_batch))
+                    torch.log(sigma_orig / old_sigma_orig + 1.0e-5)
+                    + (torch.square(old_sigma_orig) + torch.square(old_mu_orig - mu_orig))
+                    / (2.0 * torch.square(sigma_orig))
                     - 0.5,
                     axis=-1,
                 )
-                if active is not None:
-                    kl_sum = (kl * active).sum()
-                    active_total = active.sum()
+                if active_orig is not None:
+                    kl_sum = (kl * active_orig).sum()
+                    active_total = active_orig.sum()
                     if dist.is_initialized():
                         dist.all_reduce(kl_sum, op=dist.ReduceOp.SUM)
                         dist.all_reduce(active_total, op=dist.ReduceOp.SUM)
@@ -460,10 +487,23 @@ class PPO:
             value_loss=value_loss.mean(),
         )
         if entropy_batch is not None:
-            if active is not None:
-                return_["entropy"] = -(entropy_batch * active).sum() / active.sum().clamp_min(1.0)
+            entropy_orig = entropy_batch[:orig_b]
+            if active_orig is not None:
+                return_["entropy"] = -(entropy_orig * active_orig).sum() / active_orig.sum().clamp_min(1.0)
             else:
-                return_["entropy"] = -entropy_batch.mean()
+                return_["entropy"] = -entropy_orig.mean()
+
+        if self.symmetry is not None:
+            return_.update(
+                self.symmetry.compute_losses(
+                    self.actor_critic,
+                    minibatch,
+                    mu_batch,
+                    value_batch,
+                    orig_b,
+                    active_orig=active_orig,
+                )
+            )
 
         inter_vars = dict(
             ratio=ratio,

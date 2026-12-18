@@ -8,6 +8,7 @@ import torch.optim as optim
 
 import instinct_rl.modules as instinct_modules
 from instinct_rl.algorithms.ppo import PPO
+from instinct_rl.modules.symmetry_regularization import AmpSymmetryHandler
 from instinct_rl.storage.amp_storage import AmpStorage
 from instinct_rl.utils.buffer import buffer_func
 from instinct_rl.utils.utils import get_subobs_size
@@ -40,6 +41,7 @@ class WasabiAlgoMixin:
         discriminator_logit_weight_decay_coef=0.0,  # loss for last layer weight
         discriminator_gradient_torlerance=0.0,  # If the computed gradient is smaller than this value, the gradient will not be penalized.
         discriminator_backbone_gradient_only=False,  # If True, the discriminator must support encoders and backbone_run function.
+        amp_symmetry_cfg: dict | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -58,6 +60,7 @@ class WasabiAlgoMixin:
         self.discriminator_logit_weight_decay_coef = discriminator_logit_weight_decay_coef
         self.discriminator_gradient_torlerance = discriminator_gradient_torlerance
         self.discriminator_backbone_gradient_only = discriminator_backbone_gradient_only
+        self.amp_symmetry = AmpSymmetryHandler(amp_symmetry_cfg) if amp_symmetry_cfg is not None else None
 
     def init_storage(self, num_envs, num_transitions_per_env, obs_format, num_actions, num_rewards=1):
         super().init_storage(num_envs, num_transitions_per_env, obs_format, num_actions, num_rewards)
@@ -87,6 +90,12 @@ class WasabiAlgoMixin:
         self.amp_storage = AmpStorage(
             num_envs, num_transitions_per_env, [actor_state_size], [reference_state_size], device=self.device
         )
+        if self.amp_symmetry is not None:
+            self.amp_symmetry.bind(
+                obs_format[self.actor_state_key],
+                is_recurrent=self.discriminator.is_recurrent,
+                device=self.device,
+            )
 
     def distributed_data_parallel(self):
         super().distributed_data_parallel()
@@ -119,7 +128,11 @@ class WasabiAlgoMixin:
     def compute_auxiliary_reward(self, obs_pack: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         super_auxilary_reward = super().compute_auxiliary_reward(obs_pack)
         actor_state = obs_pack[self.actor_state_key]
-        disc = self.discriminator(actor_state).detach()
+        disc = (
+            self.amp_symmetry.evaluate_discriminator_logits(self.discriminator, actor_state)
+            if self.amp_symmetry is not None
+            else self.discriminator(actor_state)
+        ).detach()
         if self.discriminator_reward_type == "log":
             # Typically discimination is the output of a direct linear layer. This is the default AMP implementation.
             reward = -torch.log(1 - torch.clamp(torch.sigmoid(disc), 1e-6, 1 - 1e-6))
@@ -164,6 +177,8 @@ class WasabiAlgoMixin:
         return mean_losses, average_stats
 
     def compute_amp_losses(self, amp_minibatch: AmpStorage.MiniBatch):
+        if self.amp_symmetry is not None:
+            amp_minibatch = self.amp_symmetry.augment_amp_minibatch(amp_minibatch)
         losses, stats, inter_vars = dict(), dict(), dict()
 
         # discriminator must compute the discriminator during act()
